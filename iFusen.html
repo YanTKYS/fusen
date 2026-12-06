@@ -207,11 +207,18 @@ SOFTWARE.
     height: 16px;
     border-radius: 50%;
     border: 1px solid rgba(0, 0, 0, 0.15);
+    padding: 0;
     cursor: pointer;
     flex: none;
   }
   .note-color-dot:hover {
     transform: scale(1.15);
+  }
+  .note-color-dot:focus-visible,
+  .note-edit-btn:focus-visible,
+  .note-delete-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .note-edit-btn {
@@ -499,6 +506,8 @@ SOFTWARE.
     "#90caf9", // blue
     "#a5d6a7", // green
   ];
+  // Same order as NOTE_COLORS; used as the accessible name of each swatch.
+  const NOTE_COLOR_NAMES = ["黄", "コーラル", "ピンク", "紫", "青", "緑"];
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -814,9 +823,12 @@ SOFTWARE.
     });
     toolbar.appendChild(editBtn);
 
-    NOTE_COLORS.forEach(function (color) {
-      const dot = document.createElement("div");
+    NOTE_COLORS.forEach(function (color, i) {
+      const dot = document.createElement("button");
+      dot.type = "button";
       dot.className = "note-color-dot";
+      dot.title = "色: " + NOTE_COLOR_NAMES[i];
+      dot.setAttribute("aria-label", "色: " + NOTE_COLOR_NAMES[i]);
       dot.style.background = color;
       dot.addEventListener("pointerdown", function (e) {
         e.stopPropagation();
@@ -1463,8 +1475,12 @@ SOFTWARE.
 
     const active = document.activeElement;
     const isEditingText = active && active.isContentEditable;
+    // A focused control keeps Space for itself (see the click handler below
+    // for why that only happens after keyboard navigation).
+    const keyboardFocusedControl =
+      active && active.matches("button, input, select, textarea, a[href]");
 
-    if (e.code === "Space" && !isEditingText) {
+    if (e.code === "Space" && !isEditingText && !keyboardFocusedControl) {
       setSpacePan(true);
       e.preventDefault();
       return;
@@ -1505,6 +1521,17 @@ SOFTWARE.
   document.addEventListener("keyup", function (e) {
     if (e.code === "Space") setSpacePan(false);
   });
+
+  // A mouse click leaves focus on the button, which would then swallow Space
+  // instead of letting it pan. Drop that focus; keyboard activation
+  // (detail === 0) keeps it so Tab navigation continues from there.
+  document.addEventListener(
+    "click",
+    function (e) {
+      if (e.detail > 0 && e.target.closest("button")) e.target.closest("button").blur();
+    },
+    true
+  );
 
   // Switching windows while Space is held never delivers the keyup, which
   // would otherwise leave the board stuck in pan mode.
