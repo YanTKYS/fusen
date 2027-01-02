@@ -517,6 +517,7 @@ SOFTWARE.
   // lines there and ~100px elsewhere, so a line is treated as ~33px.
   const PIXELS_PER_WHEEL_LINE = 33;
   const PIXELS_PER_WHEEL_PAGE = 400;
+  const DIALOG_SETTLE_MS = 50; // see openDialog
 
   // must match .sticky-note in the stylesheet
   const NOTE_WIDTH = 190;
@@ -627,6 +628,9 @@ SOFTWARE.
   // Stays set until the page is reloaded: only a reload brings this tab back
   // in step with what is stored.
   let autosaveStopped = false;
+  // Dialogs that are open, or were closed less than DIALOG_SETTLE_MS ago.
+  let unsettledDialogs = 0;
+  let saveHeldBack = false;
 
   function markChanged() {
     hasUnsavedChanges = true;
@@ -663,6 +667,10 @@ SOFTWARE.
   function saveStateNow() {
     clearTimeout(saveTimer);
     if (!hasUnsavedChanges) return;
+    if (unsettledDialogs > 0) {
+      saveHeldBack = true;
+      return;
+    }
     checkStoredValue();
     if (autosaveStopped) return;
     try {
@@ -678,12 +686,69 @@ SOFTWARE.
       // every keystroke.
       if (!saveFailureReported) {
         saveFailureReported = true;
-        window.alert(
+        showAlert(
           "自動保存できませんでした。ブラウザの保存容量が不足している可能性があります。" +
             "ツールバーの保存ボタンからファイルに書き出してください。"
         );
       }
     }
+  }
+
+  /**
+   * Runs window.alert / window.confirm. They block this page, and right after
+   * they close localStorage can still return the value from before they opened,
+   * hiding what another tab saved in the meantime. Saves are therefore held
+   * back until the browser has had time to deliver such changes. The delay is
+   * not a lock: a save in another tab at practically the same moment as ours
+   * can still slip through, as described at checkStoredValue.
+   */
+  function openDialog(open) {
+    unsettledDialogs++;
+    const result = open();
+    setTimeout(function () {
+      unsettledDialogs--;
+      if (unsettledDialogs > 0 || !saveHeldBack) return;
+      saveHeldBack = false;
+      saveStateNow();
+    }, DIALOG_SETTLE_MS);
+    return result;
+  }
+
+  function showAlert(message) {
+    openDialog(function () {
+      window.alert(message);
+    });
+  }
+
+  /**
+   * Asks before replacing the whole board and calls onConfirmed on OK. Refuses
+   * while the board on screen is the only copy of this tab's work (autosave
+   * stopped), both before asking and, for changes made in another tab while the
+   * dialog was open, again afterwards.
+   */
+  function confirmReplace(actionName, message, onConfirmed) {
+    function isRefused() {
+      checkStoredValue();
+      if (!autosaveStopped) return false;
+      showAlert(
+        actionName + "を中止しました。このタブの内容は変更していません。画面下部の警告をご確認ください。"
+      );
+      return true;
+    }
+
+    // Save what is still waiting for the timer first, so that other tabs learn
+    // about it now and not after the dialog.
+    saveStateNow();
+    if (isRefused()) return;
+    const ok = openDialog(function () {
+      return window.confirm(message);
+    });
+    if (!ok) return;
+    setTimeout(function proceed() {
+      // A held-back save may just have failed and shown another dialog.
+      if (unsettledDialogs > 0) setTimeout(proceed, DIALOG_SETTLE_MS);
+      else if (!isRefused()) onConfirmed();
+    }, DIALOG_SETTLE_MS);
   }
 
   function applyStateData(data) {
@@ -793,29 +858,30 @@ SOFTWARE.
       try {
         parsed = JSON.parse(String(reader.result));
       } catch (err) {
-        window.alert("JSONとして読み取れないファイルです。復元を中止しました。");
+        showAlert("JSONとして読み取れないファイルです。復元を中止しました。");
         return;
       }
 
       const result = validateIfusenPayload(parsed);
       if (!result.ok) {
-        window.alert(result.message + " 復元を中止しました。");
+        showAlert(result.message + " 復元を中止しました。");
         return;
       }
 
-      const ok = window.confirm(
-        "現在のホワイトボードを置き換えて、選択したファイルから復元します。よろしいですか？"
+      confirmReplace(
+        "復元",
+        "現在のホワイトボードを置き換えて、選択したファイルから復元します。よろしいですか？",
+        function () {
+          applyStateData(result.data);
+          selectedNoteId = null;
+          renderAll();
+          markChanged();
+          saveStateNow();
+        }
       );
-      if (!ok) return;
-
-      applyStateData(result.data);
-      selectedNoteId = null;
-      renderAll();
-      markChanged();
-      saveStateNow();
     };
     reader.onerror = function () {
-      window.alert("ファイルの読み込みに失敗しました。復元を中止しました。");
+      showAlert("ファイルの読み込みに失敗しました。復元を中止しました。");
     };
     reader.readAsText(file);
   }
@@ -1544,15 +1610,19 @@ SOFTWARE.
   resetViewBtn.addEventListener("click", resetView);
 
   clearAllBtn.addEventListener("click", function () {
-    const ok = window.confirm("すべての付箋と描画を消去します。この操作は取り消せません。よろしいですか？");
-    if (!ok) return;
-    state.notes = [];
-    state.strokes = [];
-    state.camera = { x: 0, y: 0, zoom: 1 };
-    selectedNoteId = null;
-    renderAll();
-    markChanged();
-    saveStateNow();
+    confirmReplace(
+      "すべて消去",
+      "すべての付箋と描画を消去します。この操作は取り消せません。よろしいですか？",
+      function () {
+        state.notes = [];
+        state.strokes = [];
+        state.camera = { x: 0, y: 0, zoom: 1 };
+        selectedNoteId = null;
+        renderAll();
+        markChanged();
+        saveStateNow();
+      }
+    );
   });
 
   saveFileBtn.addEventListener("click", exportToFile);
