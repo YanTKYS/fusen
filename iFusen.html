@@ -381,6 +381,29 @@ SOFTWARE.
     line-height: 1.8;
     z-index: 5;
   }
+
+  /* ---------------------------------------------------------- */
+  /* Autosave-stopped warning                                     */
+  /* ---------------------------------------------------------- */
+
+  /* At the bottom and below the toolbar's z-index, so it can never cover the
+     save-to-file button it tells the user to press. */
+  #saveWarning {
+    position: fixed;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: min(620px, calc(100% - 28px));
+    padding: 10px 14px;
+    background: #fff;
+    border: 2px solid var(--danger);
+    border-radius: 12px;
+    box-shadow: var(--toolbar-shadow);
+    font-size: 13px;
+    line-height: 1.6;
+    z-index: 45;
+  }
 </style>
 </head>
 
@@ -466,6 +489,8 @@ SOFTWARE.
 
   <div id="brushCursor"></div>
 
+  <div id="saveWarning" role="alert" hidden></div>
+
 <!-- ============================================================ -->
 <!-- SCRIPT                                                        -->
 <!-- ============================================================ -->
@@ -544,6 +569,7 @@ SOFTWARE.
   const saveFileBtn = document.getElementById("saveFileBtn");
   const loadFileBtn = document.getElementById("loadFileBtn");
   const fileInputEl = document.getElementById("fileInput");
+  const saveWarningEl = document.getElementById("saveWarning");
 
   /* ============================================================
    * Utilities
@@ -583,22 +609,73 @@ SOFTWARE.
    * Persistence
    * ========================================================== */
 
+  const RESCUE_STEPS =
+    "このタブの内容を残すには、ツールバーの保存ボタンでファイルに書き出してから、ページを再読み込みしてください。" +
+    "書き出したファイルは必要に応じて復元できます（現在の内容との統合ではなく、全体の置き換えです）。";
+  const CONFLICT_MESSAGE =
+    "別のタブなどで保存内容が変更されたため、このタブの自動保存を停止しました。" + RESCUE_STEPS;
+  const UNREADABLE_MESSAGE =
+    "ブラウザの保存領域を読み取れないため、このタブの自動保存を停止しました。" + RESCUE_STEPS;
+
   let saveTimer = null;
   let saveFailureReported = false;
+  let hasUnsavedChanges = false;
+  // The exact string this tab last read from or wrote to localStorage; null
+  // means the key did not exist. Anything else found there was written by
+  // someone else, and saving over it would lose their work.
+  let lastSyncedValue = null;
+  // Stays set until the page is reloaded: only a reload brings this tab back
+  // in step with what is stored.
+  let autosaveStopped = false;
+
+  function markChanged() {
+    hasUnsavedChanges = true;
+  }
 
   function scheduleSave() {
+    markChanged();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveStateNow, 300);
   }
 
+  function stopAutosave(message) {
+    autosaveStopped = true;
+    saveWarningEl.textContent = message;
+    saveWarningEl.hidden = false;
+  }
+
+  /**
+   * Stops autosave when the stored board is no longer the one this tab knows.
+   * This is a check, not a lock: two tabs saving at practically the same
+   * moment can both pass it. The storage event then warns the tab whose board
+   * was overwritten.
+   */
+  function checkStoredValue() {
+    if (autosaveStopped) return;
+    try {
+      if (localStorage.getItem(STORAGE_KEY) !== lastSyncedValue) stopAutosave(CONFLICT_MESSAGE);
+    } catch (err) {
+      console.warn("iFusen: failed to read stored state", err);
+      stopAutosave(UNREADABLE_MESSAGE);
+    }
+  }
+
   function saveStateNow() {
     clearTimeout(saveTimer);
+    if (!hasUnsavedChanges) return;
+    checkStoredValue();
+    if (autosaveStopped) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      const value = JSON.stringify(state);
+      localStorage.setItem(STORAGE_KEY, value);
+      lastSyncedValue = value;
+      hasUnsavedChanges = false;
+      saveFailureReported = false;
     } catch (err) {
       console.warn("iFusen: failed to save state", err);
-      // Warn once only: a silently failing autosave loses the board at the next
-      // reload, but repeating the alert would interrupt every keystroke.
+      // Warn once per run of failures: a silently failing autosave loses the
+      // board at the next reload, but repeating the alert would interrupt
+      // every keystroke.
       if (!saveFailureReported) {
         saveFailureReported = true;
         window.alert(
@@ -620,9 +697,17 @@ SOFTWARE.
   }
 
   function loadState() {
+    let raw;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
+      raw = localStorage.getItem(STORAGE_KEY);
+    } catch (err) {
+      console.warn("iFusen: failed to read stored state", err);
+      stopAutosave(UNREADABLE_MESSAGE);
+      return;
+    }
+    lastSyncedValue = raw;
+    if (!raw) return;
+    try {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") applyStateData(parsed);
     } catch (err) {
@@ -726,6 +811,7 @@ SOFTWARE.
       applyStateData(result.data);
       selectedNoteId = null;
       renderAll();
+      markChanged();
       saveStateNow();
     };
     reader.onerror = function () {
@@ -808,6 +894,7 @@ SOFTWARE.
 
     const toolbar = document.createElement("div");
     toolbar.className = "note-toolbar";
+    toolbar.addEventListener("mousedown", keepTextFocus);
 
     const editBtn = document.createElement("button");
     editBtn.className = "note-edit-btn";
@@ -963,6 +1050,15 @@ SOFTWARE.
     textEl.contentEditable = "false";
   }
 
+  /**
+   * For mousedown on controls that leave the note selected. Letting them take
+   * the focus would end text editing unnoticed, and the next Backspace would
+   * delete the whole note instead of one character.
+   */
+  function keepTextFocus(e) {
+    e.preventDefault();
+  }
+
   function wireNoteInteractions(el, note, textEl) {
     let dragging = false;
     let dragPointerId = null;
@@ -1016,6 +1112,7 @@ SOFTWARE.
       if (moved) {
         note.x = startWorld.x + dx / state.camera.zoom;
         note.y = startWorld.y + dy / state.camera.zoom;
+        markChanged(); // saved on release, or earlier if the page goes away
         el.style.left = note.x + "px";
         el.style.top = note.y + "px";
       }
@@ -1072,6 +1169,10 @@ SOFTWARE.
     });
 
     textEl.addEventListener("blur", function () {
+      // Still the active element: the page as a whole lost focus (tab or window
+      // switch, dialog). The browser gives the focus back on return, so stay in
+      // edit mode.
+      if (document.activeElement === textEl) return;
       if (textEl.classList.contains("editing")) exitEditMode(textEl);
     });
   }
@@ -1342,6 +1443,7 @@ SOFTWARE.
       if (Math.abs(dx) + Math.abs(dy) > DRAG_THRESHOLD) pointerMoved = true;
       state.camera.x = camStart.x + dx;
       state.camera.y = camStart.y + dy;
+      if (dx !== 0 || dy !== 0) markChanged();
       applyCamera();
       return;
     }
@@ -1431,6 +1533,14 @@ SOFTWARE.
     });
   });
 
+  // The other tools clear the selection, so there clicking away ends editing.
+  toolbarEl.addEventListener("mousedown", function (e) {
+    const toolBtn = e.target.closest("[data-tool]");
+    if (!toolBtn || toolBtn.dataset.tool === "select") keepTextFocus(e);
+  });
+  clearAllBtn.addEventListener("mousedown", keepTextFocus);
+  saveWarningEl.addEventListener("mousedown", keepTextFocus);
+
   resetViewBtn.addEventListener("click", resetView);
 
   clearAllBtn.addEventListener("click", function () {
@@ -1441,6 +1551,7 @@ SOFTWARE.
     state.camera = { x: 0, y: 0, zoom: 1 };
     selectedNoteId = null;
     renderAll();
+    markChanged();
     saveStateNow();
   });
 
@@ -1468,7 +1579,8 @@ SOFTWARE.
   document.addEventListener("keydown", function (e) {
     // Keys that belong to an in-progress kana/kanji conversion are the IME's,
     // not ours: Escape there means "cancel the conversion", not "stop editing".
-    if (e.isComposing) return;
+    // Safari reports the key that ends a conversion only through keyCode 229.
+    if (e.isComposing || e.keyCode === 229) return;
 
     // Leave browser and OS shortcuts alone (Ctrl+V, Ctrl+P, Cmd+N ...):
     // they must not be mistaken for the single-letter tool shortcuts.
@@ -1476,8 +1588,9 @@ SOFTWARE.
 
     const active = document.activeElement;
     const isEditingText = active && active.isContentEditable;
-    // A focused control keeps Space for itself (see the click handler below
-    // for why that only happens after keyboard navigation).
+    // A focused control keeps Space for itself, and Delete/Backspace there do
+    // not reach the note (see the click handler below for why that only happens
+    // after keyboard navigation).
     const keyboardFocusedControl =
       active && active.matches("button, input, select, textarea, a[href]");
 
@@ -1497,7 +1610,7 @@ SOFTWARE.
       return;
     }
 
-    if ((e.key === "Delete" || e.key === "Backspace") && selectedNoteId) {
+    if ((e.key === "Delete" || e.key === "Backspace") && selectedNoteId && !keyboardFocusedControl) {
       e.preventDefault(); // Backspace would otherwise navigate back in some browsers
       deleteNote(selectedNoteId);
       return;
@@ -1547,6 +1660,12 @@ SOFTWARE.
   window.addEventListener("beforeunload", saveStateNow);
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") saveStateNow();
+    else checkStoredValue();
+  });
+  window.addEventListener("focus", checkStoredValue);
+  // key is null when the whole storage was cleared
+  window.addEventListener("storage", function (e) {
+    if (e.key === STORAGE_KEY || e.key === null) checkStoredValue();
   });
 
   function init() {
